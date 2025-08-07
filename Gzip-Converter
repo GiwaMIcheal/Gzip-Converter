@@ -1,0 +1,751 @@
+# -*- coding: utf-8 -*-
+from burp import IBurpExtender, IProxyListener, ITab
+from javax.swing import (JPanel, JCheckBox, JLabel, JButton, JTextArea, JScrollPane, 
+                        SwingUtilities, JTabbedPane, JSplitPane, JTable, BorderFactory,
+                        JProgressBar, JSpinner, SpinnerNumberModel)
+from javax.swing.border import TitledBorder, EmptyBorder
+from javax.swing.table import DefaultTableModel
+from java.awt import (BorderLayout, FlowLayout, GridBagLayout, GridBagConstraints, 
+                     Color, Font, Dimension, Insets)
+from java.awt.event import ActionListener
+from java.io import ByteArrayOutputStream
+from java.util.zip import GZIPOutputStream
+import re
+import threading
+import time
+
+class BurpExtender(IBurpExtender, IProxyListener, ITab):
+    def registerExtenderCallbacks(self, callbacks):
+        self._callbacks = callbacks
+        self._helpers = callbacks.getHelpers()
+        
+        # Set extension name
+        callbacks.setExtensionName("GZip Request Compressor")
+        
+        # Initialize settings
+        self.enabled = True
+        self.compression_level = 6  # Default compression level (1-9)
+        self.url_filter = ".*"
+        
+        # Request type filters
+        self.compress_post = True
+        self.compress_put = True
+        self.compress_patch = True
+        self.compress_delete = False
+        
+        # Content type filters
+        self.compress_json = True
+        self.compress_xml = True
+        self.compress_form = True
+        self.compress_text = True
+        self.compress_all_content_types = False
+        
+        # Statistics
+        self.total_requests = 0
+        self.compressed_requests = 0
+        self.total_bytes_saved = 0
+        self.error_count = 0
+        
+        # Activity tracking
+        self.recent_activity = []
+        
+        # Build UI
+        self._build_ui()
+        
+        # Register listeners
+        callbacks.registerProxyListener(self)
+        callbacks.addSuiteTab(self)
+        
+        # Log startup
+        self._log("GZip Request Compressor extension loaded successfully")
+        self._log("Ready to compress request bodies with gzip encoding")
+
+    def _build_ui(self):
+        # Main panel with split layout
+        self._main_panel = JPanel(BorderLayout())
+        
+        # Create tabbed interface
+        self._tabbed_pane = JTabbedPane()
+        
+        # Settings tab
+        settings_panel = self._create_settings_panel()
+        self._tabbed_pane.addTab("Configuration", settings_panel)
+        
+        # Activity tab
+        activity_panel = self._create_activity_panel()
+        self._tabbed_pane.addTab("Activity Monitor", activity_panel)
+        
+        # Statistics tab
+        stats_panel = self._create_statistics_panel()
+        self._tabbed_pane.addTab("Statistics", stats_panel)
+        
+        # Create split pane for main content and logs
+        self._split_pane = JSplitPane(JSplitPane.VERTICAL_SPLIT)
+        self._split_pane.setTopComponent(self._tabbed_pane)
+        self._split_pane.setBottomComponent(self._create_log_panel())
+        self._split_pane.setDividerLocation(400)
+        self._split_pane.setResizeWeight(0.6)
+        
+        self._main_panel.add(self._split_pane, BorderLayout.CENTER)
+        
+        # Status bar
+        status_bar = self._create_status_bar()
+        self._main_panel.add(status_bar, BorderLayout.SOUTH)
+        
+        self._update_ui_state()
+
+    def _create_settings_panel(self):
+        panel = JPanel(BorderLayout())
+        panel.setBorder(EmptyBorder(10, 10, 10, 10))
+        
+        # Main controls section
+        main_controls = JPanel(GridBagLayout())
+        main_controls.setBorder(TitledBorder("Main Controls"))
+        gbc = GridBagConstraints()
+        gbc.insets = Insets(5, 5, 5, 5)
+        gbc.anchor = GridBagConstraints.WEST
+        
+        # Enable/Disable toggle
+        gbc.gridx, gbc.gridy = 0, 0
+        gbc.gridwidth = 2
+        self._enabled_cb = JCheckBox("Enable GZip Compression", self.enabled)
+        self._enabled_cb.setFont(Font("Arial", Font.BOLD, 12))
+        main_controls.add(self._enabled_cb, gbc)
+        
+        # Compression level
+        gbc.gridx, gbc.gridy = 0, 1
+        gbc.gridwidth = 1
+        main_controls.add(JLabel("Compression Level (1-9):"), gbc)
+        gbc.gridx = 1
+        self._compression_spinner = JSpinner(SpinnerNumberModel(self.compression_level, 1, 9, 1))
+        self._compression_spinner.setPreferredSize(Dimension(60, 25))
+        main_controls.add(self._compression_spinner, gbc)
+        
+        # URL filter
+        gbc.gridx, gbc.gridy = 0, 2
+        main_controls.add(JLabel("URL Filter (regex):"), gbc)
+        gbc.gridx = 1
+        gbc.fill = GridBagConstraints.HORIZONTAL
+        gbc.weightx = 1.0
+        from javax.swing import JTextField
+        self._url_filter_field = JTextField(self.url_filter, 30)
+        main_controls.add(self._url_filter_field, gbc)
+        
+        panel.add(main_controls, BorderLayout.NORTH)
+        
+        # Filter sections
+        filters_panel = JPanel(GridBagLayout())
+        
+        # HTTP Methods section
+        methods_panel = JPanel(GridBagLayout())
+        methods_panel.setBorder(TitledBorder("HTTP Methods to Compress"))
+        gbc = GridBagConstraints()
+        gbc.insets = Insets(2, 5, 2, 5)
+        gbc.anchor = GridBagConstraints.WEST
+        
+        self._post_cb = JCheckBox("POST", self.compress_post)
+        self._put_cb = JCheckBox("PUT", self.compress_put)
+        self._patch_cb = JCheckBox("PATCH", self.compress_patch)
+        self._delete_cb = JCheckBox("DELETE", self.compress_delete)
+        
+        gbc.gridx, gbc.gridy = 0, 0
+        methods_panel.add(self._post_cb, gbc)
+        gbc.gridx = 1
+        methods_panel.add(self._put_cb, gbc)
+        gbc.gridx = 0
+        gbc.gridy = 1
+        methods_panel.add(self._patch_cb, gbc)
+        gbc.gridx = 1
+        methods_panel.add(self._delete_cb, gbc)
+        
+        # Content Types section
+        content_panel = JPanel(GridBagLayout())
+        content_panel.setBorder(TitledBorder("Content Types to Compress"))
+        gbc = GridBagConstraints()
+        gbc.insets = Insets(2, 5, 2, 5)
+        gbc.anchor = GridBagConstraints.WEST
+        
+        self._json_cb = JCheckBox("application/json", self.compress_json)
+        self._xml_cb = JCheckBox("application/xml", self.compress_xml)
+        self._form_cb = JCheckBox("application/x-www-form-urlencoded", self.compress_form)
+        self._text_cb = JCheckBox("text/*", self.compress_text)
+        self._all_content_cb = JCheckBox("All Content Types", self.compress_all_content_types)
+        
+        gbc.gridx, gbc.gridy = 0, 0
+        content_panel.add(self._json_cb, gbc)
+        gbc.gridx = 1
+        content_panel.add(self._xml_cb, gbc)
+        gbc.gridx = 0
+        gbc.gridy = 1
+        content_panel.add(self._form_cb, gbc)
+        gbc.gridx = 1
+        content_panel.add(self._text_cb, gbc)
+        gbc.gridx = 0
+        gbc.gridy = 2
+        gbc.gridwidth = 2
+        content_panel.add(self._all_content_cb, gbc)
+        
+        # Add filter panels
+        gbc = GridBagConstraints()
+        gbc.fill = GridBagConstraints.HORIZONTAL
+        gbc.weightx = 1.0
+        gbc.insets = Insets(5, 0, 5, 0)
+        
+        gbc.gridx, gbc.gridy = 0, 0
+        filters_panel.add(methods_panel, gbc)
+        gbc.gridy = 1
+        filters_panel.add(content_panel, gbc)
+        
+        panel.add(filters_panel, BorderLayout.CENTER)
+        
+        # Apply/Reset buttons
+        buttons_panel = JPanel(FlowLayout())
+        self._apply_btn = JButton("Apply Settings")
+        self._apply_btn.addActionListener(ApplyButtonListener(self))
+        self._reset_stats_btn = JButton("Reset Statistics")
+        self._reset_stats_btn.addActionListener(ResetButtonListener(self))
+        
+        buttons_panel.add(self._apply_btn)
+        buttons_panel.add(self._reset_stats_btn)
+        
+        panel.add(buttons_panel, BorderLayout.SOUTH)
+        
+        return panel
+
+    def _create_activity_panel(self):
+        panel = JPanel(BorderLayout())
+        panel.setBorder(EmptyBorder(10, 10, 10, 10))
+        
+        # Activity table
+        columns = ["Time", "Method", "URL", "Original Size", "Compressed Size", "Compression %", "Status"]
+        self._activity_model = DefaultTableModel(columns, 0)
+        self._activity_table = JTable(self._activity_model)
+        self._activity_table.setAutoCreateRowSorter(True)
+        self._activity_table.setRowHeight(20)
+        
+        # Set column widths
+        column_model = self._activity_table.getColumnModel()
+        column_model.getColumn(0).setPreferredWidth(80)   # Time
+        column_model.getColumn(1).setPreferredWidth(60)   # Method
+        column_model.getColumn(2).setPreferredWidth(300)  # URL
+        column_model.getColumn(3).setPreferredWidth(80)   # Original Size
+        column_model.getColumn(4).setPreferredWidth(80)   # Compressed Size
+        column_model.getColumn(5).setPreferredWidth(80)   # Compression %
+        column_model.getColumn(6).setPreferredWidth(80)   # Status
+        
+        scroll_pane = JScrollPane(self._activity_table)
+        panel.add(scroll_pane, BorderLayout.CENTER)
+        
+        # Clear activity button
+        clear_panel = JPanel(FlowLayout())
+        self._clear_activity_btn = JButton("Clear Activity Log")
+        self._clear_activity_btn.addActionListener(ClearActivityListener(self))
+        clear_panel.add(self._clear_activity_btn)
+        
+        panel.add(clear_panel, BorderLayout.SOUTH)
+        
+        return panel
+
+    def _create_statistics_panel(self):
+        panel = JPanel(GridBagLayout())
+        panel.setBorder(EmptyBorder(15, 15, 15, 15))
+        
+        gbc = GridBagConstraints()
+        gbc.insets = Insets(10, 10, 10, 10)
+        gbc.anchor = GridBagConstraints.WEST
+        
+        # Statistics labels
+        font = Font("Arial", Font.BOLD, 14)
+        
+        gbc.gridx, gbc.gridy = 0, 0
+        panel.add(JLabel("Total Requests Processed:"), gbc)
+        gbc.gridx = 1
+        self._total_requests_label = JLabel("0")
+        self._total_requests_label.setFont(font)
+        panel.add(self._total_requests_label, gbc)
+        
+        gbc.gridx, gbc.gridy = 0, 1
+        panel.add(JLabel("Requests Compressed:"), gbc)
+        gbc.gridx = 1
+        self._compressed_requests_label = JLabel("0")
+        self._compressed_requests_label.setFont(font)
+        self._compressed_requests_label.setForeground(Color(0, 128, 0))
+        panel.add(self._compressed_requests_label, gbc)
+        
+        gbc.gridx, gbc.gridy = 0, 2
+        panel.add(JLabel("Total Bytes Saved:"), gbc)
+        gbc.gridx = 1
+        self._bytes_saved_label = JLabel("0")
+        self._bytes_saved_label.setFont(font)
+        self._bytes_saved_label.setForeground(Color(0, 0, 255))
+        panel.add(self._bytes_saved_label, gbc)
+        
+        gbc.gridx, gbc.gridy = 0, 3
+        panel.add(JLabel("Compression Errors:"), gbc)
+        gbc.gridx = 1
+        self._errors_label = JLabel("0")
+        self._errors_label.setFont(font)
+        self._errors_label.setForeground(Color(255, 0, 0))
+        panel.add(self._errors_label, gbc)
+        
+        gbc.gridx, gbc.gridy = 0, 4
+        panel.add(JLabel("Success Rate:"), gbc)
+        gbc.gridx = 1
+        self._success_rate_label = JLabel("0%")
+        self._success_rate_label.setFont(font)
+        panel.add(self._success_rate_label, gbc)
+        
+        return panel
+
+    def _create_log_panel(self):
+        log_panel = JPanel(BorderLayout())
+        log_panel.setBorder(TitledBorder("Debug Log"))
+        
+        self._log_area = JTextArea(15, 80)
+        self._log_area.setEditable(False)
+        self._log_area.setFont(Font("Courier New", Font.PLAIN, 11))
+        self._log_area.setBackground(Color(248, 248, 248))
+        
+        log_scroll = JScrollPane(self._log_area)
+        log_scroll.setVerticalScrollBarPolicy(JScrollPane.VERTICAL_SCROLLBAR_ALWAYS)
+        log_panel.add(log_scroll, BorderLayout.CENTER)
+        
+        # Log control buttons
+        log_controls = JPanel(FlowLayout())
+        self._clear_log_btn = JButton("Clear Log")
+        self._clear_log_btn.addActionListener(ClearLogListener(self))
+        log_controls.add(self._clear_log_btn)
+        
+        log_panel.add(log_controls, BorderLayout.SOUTH)
+        
+        return log_panel
+
+    def _create_status_bar(self):
+        status_panel = JPanel(FlowLayout(FlowLayout.LEFT))
+        status_panel.setBorder(BorderFactory.createLoweredBevelBorder())
+        
+        self._status_label = JLabel("Status: Ready")
+        self._status_label.setFont(Font("Arial", Font.PLAIN, 11))
+        status_panel.add(self._status_label)
+        
+        # Add some spacing
+        status_panel.add(JLabel("    "))
+        
+        self._activity_indicator = JProgressBar()
+        self._activity_indicator.setIndeterminate(False)
+        self._activity_indicator.setStringPainted(True)
+        self._activity_indicator.setString("Idle")
+        self._activity_indicator.setPreferredSize(Dimension(120, 16))
+        status_panel.add(self._activity_indicator)
+        
+        return status_panel
+
+    def getTabCaption(self):
+        return "GZip Compressor"
+
+    def getUiComponent(self):
+        return self._main_panel
+
+    def _apply_settings(self):
+        try:
+            old_enabled = self.enabled
+            
+            # Get values from UI
+            self.enabled = self._enabled_cb.isSelected()
+            self.compression_level = int(self._compression_spinner.getValue())
+            
+            # URL filter
+            new_filter = self._url_filter_field.getText().strip()
+            if not new_filter:
+                new_filter = ".*"
+            
+            # Test regex
+            re.compile(new_filter)
+            self.url_filter = new_filter
+            
+            # Method filters
+            self.compress_post = self._post_cb.isSelected()
+            self.compress_put = self._put_cb.isSelected()
+            self.compress_patch = self._patch_cb.isSelected()
+            self.compress_delete = self._delete_cb.isSelected()
+            
+            # Content type filters
+            self.compress_json = self._json_cb.isSelected()
+            self.compress_xml = self._xml_cb.isSelected()
+            self.compress_form = self._form_cb.isSelected()
+            self.compress_text = self._text_cb.isSelected()
+            self.compress_all_content_types = self._all_content_cb.isSelected()
+            
+            # Update UI state immediately after applying settings
+            self._update_ui_state()
+            
+            status_change = ""
+            if old_enabled != self.enabled:
+                status_change = " - Extension " + ("ENABLED" if self.enabled else "DISABLED")
+            
+            self._log("Settings applied successfully" + status_change)
+            self._log("Compression level: " + str(self.compression_level) + ", URL filter: '" + self.url_filter + "'")
+            
+        except Exception as e:
+            self._log("ERROR applying settings: " + str(e))
+
+    def _reset_statistics(self):
+        self.total_requests = 0
+        self.compressed_requests = 0
+        self.total_bytes_saved = 0
+        self.error_count = 0
+        self._update_statistics_display()
+        self._log("All statistics have been reset")
+
+    def _clear_activity_log(self):
+        self._activity_model.setRowCount(0)
+        self.recent_activity = []
+        self._log("Activity log cleared")
+
+    def _clear_debug_log(self):
+        def clear():
+            self._log_area.setText("")
+        SwingUtilities.invokeLater(clear)
+
+    def _update_ui_state(self):
+        def update():
+            if self.enabled:
+                self._status_label.setText("Status: ENABLED - Compressing requests")
+                self._status_label.setForeground(Color(0, 128, 0))
+            else:
+                self._status_label.setText("Status: DISABLED")
+                self._status_label.setForeground(Color(128, 0, 0))
+            
+            self._update_statistics_display()
+        
+        SwingUtilities.invokeLater(update)
+
+    def _update_statistics_display(self):
+        def update():
+            self._total_requests_label.setText(str(self.total_requests))
+            self._compressed_requests_label.setText(str(self.compressed_requests))
+            self._bytes_saved_label.setText(self._format_bytes(self.total_bytes_saved))
+            self._errors_label.setText(str(self.error_count))
+            
+            if self.total_requests > 0:
+                success_rate = (float(self.compressed_requests) / float(self.total_requests)) * 100
+                self._success_rate_label.setText("%.1f%%" % success_rate)
+            else:
+                self._success_rate_label.setText("0%")
+        
+        SwingUtilities.invokeLater(update)
+
+    def _format_bytes(self, bytes_count):
+        if bytes_count < 1024:
+            return str(bytes_count) + " B"
+        elif bytes_count < 1024 * 1024:
+            return "%.1f KB" % (bytes_count / 1024.0)
+        else:
+            return "%.1f MB" % (bytes_count / (1024.0 * 1024.0))
+
+    def _log(self, message):
+        from java.text import SimpleDateFormat
+        from java.util import Date
+        
+        formatter = SimpleDateFormat("HH:mm:ss")
+        timestamp = formatter.format(Date())
+        entry = "[" + timestamp + "] " + message + "\n"
+        
+        def update_log():
+            self._log_area.append(entry)
+            self._log_area.setCaretPosition(self._log_area.getDocument().getLength())
+        
+        SwingUtilities.invokeLater(update_log)
+        print("[GZipCompressor] " + message)
+
+    def _add_activity_entry(self, method, url, original_size, compressed_size, status):
+        def add():
+            from java.text import SimpleDateFormat
+            from java.util import Date
+            
+            formatter = SimpleDateFormat("HH:mm:ss")
+            time_str = formatter.format(Date())
+            
+            compression_ratio = 0
+            if original_size > 0:
+                compression_ratio = ((original_size - compressed_size) / float(original_size)) * 100
+            
+            row = [
+                time_str,
+                method,
+                url[:50] + "..." if len(url) > 50 else url,
+                self._format_bytes(original_size),
+                self._format_bytes(compressed_size),
+                "%.1f%%" % compression_ratio if status == "SUCCESS" else "N/A",
+                status
+            ]
+            
+            self._activity_model.insertRow(0, row)
+            
+            # Keep only last 100 entries
+            while self._activity_model.getRowCount() > 100:
+                self._activity_model.removeRow(self._activity_model.getRowCount() - 1)
+        
+        SwingUtilities.invokeLater(add)
+
+    def processProxyMessage(self, messageIsRequest, message):
+        """Process proxy messages for gzip compression"""
+        if not messageIsRequest:
+            return
+        
+        self._process_request(message)
+
+    def _process_request(self, message):
+        try:
+            self.total_requests += 1
+            
+            if not self.enabled:
+                return
+            
+            messageInfo = message.getMessageInfo()
+            request_bytes = messageInfo.getRequest()
+            
+            if not request_bytes or len(request_bytes) == 0:
+                return
+            
+            # Parse request
+            request_str = self._helpers.bytesToString(request_bytes)
+            
+            # Extract components
+            lines = request_str.split('\n')
+            if len(lines) < 1:
+                return
+            
+            first_line = lines[0].strip()
+            parts = first_line.split(' ')
+            if len(parts) < 3:
+                return
+            
+            method = parts[0].upper()
+            path = parts[1]
+            
+            # Get host
+            host = "unknown"
+            for line in lines[1:]:
+                if line.lower().startswith('host:'):
+                    host = line.split(':', 1)[1].strip()
+                    break
+            
+            url = "http://" + host + path
+            
+            # Apply filters
+            if not self._should_compress_request(method, request_str, url):
+                return
+            
+            # Find body
+            body_start = request_str.find('\r\n\r\n')
+            if body_start == -1:
+                body_start = request_str.find('\n\n')
+                if body_start == -1:
+                    return
+                body_start += 2
+            else:
+                body_start += 4
+            
+            if body_start >= len(request_str):
+                return
+            
+            body_str = request_str[body_start:]
+            if not body_str.strip():
+                return
+            
+            # Check if already compressed
+            header_section = request_str[:body_start].lower()
+            if "content-encoding:" in header_section and "gzip" in header_section:
+                self._log("Request already has gzip encoding, skipping: " + url)
+                return
+            
+            # Compress body
+            original_size = len(body_str)
+            compressed_body = self._gzip_compress(body_str)
+            
+            if compressed_body is None:
+                self.error_count += 1
+                self._add_activity_entry(method, url, original_size, 0, "ERROR")
+                return
+            
+            compressed_size = len(compressed_body)
+            
+            # Update headers and create new request
+            new_request_bytes = self._create_compressed_request(request_str, body_start, compressed_body)
+            
+            if new_request_bytes:
+                messageInfo.setRequest(new_request_bytes)
+                
+                self.compressed_requests += 1
+                bytes_saved = original_size - compressed_size
+                self.total_bytes_saved += bytes_saved
+                
+                self._add_activity_entry(method, url, original_size, compressed_size, "SUCCESS")
+                self._log("Compressed " + method + " request to " + url + " (" + 
+                         str(original_size) + " -> " + str(compressed_size) + " bytes, " +
+                         "%.1f%% reduction)" % (((original_size - compressed_size) / float(original_size)) * 100))
+            else:
+                self.error_count += 1
+                self._add_activity_entry(method, url, original_size, 0, "ERROR")
+            
+            self._update_statistics_display()
+            
+        except Exception as e:
+            self.error_count += 1
+            self._log("ERROR processing request: " + str(e))
+            import traceback
+            self._log("TRACEBACK: " + str(traceback.format_exc()))
+
+    def _should_compress_request(self, method, request_str, url):
+        """Check if request should be compressed based on filters"""
+        
+        # URL filter
+        if not re.search(self.url_filter, url):
+            return False
+        
+        # Method filter
+        if method == "POST" and not self.compress_post:
+            return False
+        if method == "PUT" and not self.compress_put:
+            return False
+        if method == "PATCH" and not self.compress_patch:
+            return False
+        if method == "DELETE" and not self.compress_delete:
+            return False
+        
+        # If method not in our list, skip
+        if method not in ["POST", "PUT", "PATCH", "DELETE"]:
+            return False
+        
+        # Content type filter
+        if not self.compress_all_content_types:
+            content_type = ""
+            for line in request_str.split('\n'):
+                if line.lower().startswith('content-type:'):
+                    content_type = line.split(':', 1)[1].strip().lower()
+                    break
+            
+            if not content_type:
+                return False
+            
+            should_compress = False
+            if self.compress_json and "application/json" in content_type:
+                should_compress = True
+            elif self.compress_xml and ("application/xml" in content_type or "text/xml" in content_type):
+                should_compress = True
+            elif self.compress_form and "application/x-www-form-urlencoded" in content_type:
+                should_compress = True
+            elif self.compress_text and content_type.startswith("text/"):
+                should_compress = True
+            
+            if not should_compress:
+                return False
+        
+        return True
+
+    def _gzip_compress(self, data):
+        """Compress string data using gzip"""
+        try:
+            # Convert string to bytes
+            data_bytes = data.encode('utf-8')
+            
+            # Create byte array output stream
+            byte_stream = ByteArrayOutputStream()
+            
+            # Create gzip output stream
+            gzip_stream = GZIPOutputStream(byte_stream)
+            
+            # Write data and close
+            gzip_stream.write(data_bytes)
+            gzip_stream.close()
+            
+            # Get compressed bytes
+            compressed_bytes = byte_stream.toByteArray()
+            
+            return compressed_bytes
+            
+        except Exception as e:
+            self._log("ERROR compressing data: " + str(e))
+            return None
+
+    def _create_compressed_request(self, original_request, body_start, compressed_body):
+        """Create new request with compressed body and updated headers"""
+        try:
+            header_section = original_request[:body_start]
+            
+            # Update headers
+            new_headers = self._update_headers_for_gzip(header_section, len(compressed_body))
+            
+            # Create new request bytes
+            new_request_str = new_headers + '\r\n\r\n'
+            new_request_bytes = bytearray(new_request_str.encode('utf-8'))
+            
+            # Append compressed body
+            for byte_val in compressed_body:
+                new_request_bytes.append(byte_val & 0xFF)
+            
+            return bytes(new_request_bytes)
+            
+        except Exception as e:
+            self._log("ERROR creating compressed request: " + str(e))
+            return None
+
+    def _update_headers_for_gzip(self, header_section, compressed_length):
+        """Update headers for gzip compression"""
+        lines = header_section.split('\n')
+        new_lines = []
+        has_content_encoding = False
+        
+        for line in lines:
+            line = line.rstrip('\r')
+            if not line.strip():
+                continue
+            
+            line_lower = line.lower()
+            
+            # Update Content-Length
+            if line_lower.startswith('content-length:'):
+                new_lines.append('Content-Length: ' + str(compressed_length))
+            # Update or add Content-Encoding
+            elif line_lower.startswith('content-encoding:'):
+                new_lines.append('Content-Encoding: gzip')
+                has_content_encoding = True
+            else:
+                new_lines.append(line)
+        
+        # Add Content-Encoding if not present
+        if not has_content_encoding:
+            new_lines.append('Content-Encoding: gzip')
+        
+        return '\r\n'.join(new_lines)
+
+
+# Event listeners
+class ApplyButtonListener(ActionListener):
+    def __init__(self, extender):
+        self.extender = extender
+    
+    def actionPerformed(self, event):
+        self.extender._apply_settings()
+
+class ResetButtonListener(ActionListener):
+    def __init__(self, extender):
+        self.extender = extender
+    
+    def actionPerformed(self, event):
+        self.extender._reset_statistics()
+
+class ClearActivityListener(ActionListener):
+    def __init__(self, extender):
+        self.extender = extender
+    
+    def actionPerformed(self, event):
+        self.extender._clear_activity_log()
+
+class ClearLogListener(ActionListener):
+    def __init__(self, extender):
+        self.extender = extender
+    
+    def actionPerformed(self, event):
+        self.extender._clear_debug_log()
